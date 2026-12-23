@@ -1,29 +1,29 @@
 #!/usr/bin/env python3
 """
-[INPUT]: 标准输入或文件中的公开小结、Pillow、系统中文字体
-[OUTPUT]: 1080 像素宽的自适应 PNG 规格单
-[POS]: 购房 DNA 本地排版工具，不读取对话和自用档案
+[INPUT]: 公开小结、summary.js 与本机 Chrome 或 Chromium
+[OUTPUT]: 将网页同款 1080 像素宽的规格单保存为 PNG
+[POS]: 购房 DNA 导出入口，负责字段白名单和隔离执行
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
 import argparse
+import base64
 import json
-import math
 import os
 import re
+import shutil
+import subprocess
 import sys
-from functools import lru_cache
+import tempfile
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
-
-WIDTH = 1080
-PAPER, GREEN, INK = "#faf8ef", "#183f35", "#203b33"
-MUTED, LINE, GOLD = "#506960", "#d6ded2", "#e6c588"
-DIMS = ("layout", "amenities", "location", "community")
-LABELS = ("户型空间", "周边配套", "区位通勤", "小区环境")
-COLORS = ("#1d503f", "#9bb49b", "#4a8570", "#d9b578")
-GROUPS = {"redLines": "明确排除", "acceptables": "可接受项", "solutions": "空间备选"}
-FIELDS = {"overview", "budget", "reason", *DIMS}
+ROWS = {
+    "layout": {"orientation": "朝向", "rooms": "居室", "area": "面积", "floorPlan": "格局楼层"},
+    "amenities": {"subway": "地铁", "dailyLife": "生活商圈", "leisure": "休闲医疗"},
+    "location": {"commute": "上班通勤", "preferredAreas": "可选区域", "excludedAreas": "拒绝区域"},
+    "community": {"property": "物业房型", "parkingAndVibe": "车位环境", "renovation": "装修态度"},
+}
+GROUPS = {"redLines": 6, "acceptables": 6, "solutions": 3}
+FIELDS = {"overview", "budget", "reason", *ROWS}
 PRIVATE = re.compile(
     r"独居|单身|一个人住|出资|资助|首付来源|我妈|我爸|女友|男友|离异|门牌号|拍板|身份证|手机号|微信号|"
     r"(?<!\d)1[3-9]\d{9}(?!\d)|\S+@\S+\.\S+|https?://|[0-9]+号楼|[0-9]+单元[0-9]+"
@@ -46,120 +46,84 @@ def validate(card):
         type(w) is int and 0 <= w <= 100 for w in weights
     ) or sum(weights) != 100:
         raise ValueError("请传入四个非负整数权重，合计 100。")
-    for key in (FIELDS - {"budget"}) | ({"budget"} & card.keys()):
+    for key in ("overview", "reason"):
         check_text(card.get(key))
+    if "budget" in card:
+        check_text(card["budget"])
+    blocks = [spec_rows(key, card.get(key)) for key in ROWS]
     for key in GROUPS:
         items = card.get(key, [])
-        if not isinstance(items, list) or len(items) > (3 if key == "solutions" else 6):
+        if not isinstance(items, list) or len(items) > GROUPS[key]:
             raise ValueError("排除和接受项各至多六条，空间备选至多三条。")
         for item in items:
             check_text(item)
+    return {
+        "blocks": blocks, "weights": weights, "overview": card["overview"],
+        "budget": card.get("budget", ""), "reason": card["reason"],
+        **{key: card.get(key, []) for key in GROUPS},
+    }
 
 
-# ---- 字体与换行 ----
-@lru_cache(maxsize=None)
-def font(size, bold=False):
-    fonts = [
-        (os.environ.get("DNA_FONT"), 0),
-        ("/System/Library/Fonts/Hiragino Sans GB.ttc", 2 if bold else 0),
-        ("C:/Windows/Fonts/msyhbd.ttc" if bold else "C:/Windows/Fonts/msyh.ttc", 0),
-        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
-        ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+def spec_rows(key, values):
+    # 旧版整段条件保留原文，避免猜测它属于哪个子项。
+    if isinstance(values, str):
+        check_text(values)
+        return [{"label": "筛选条件", "value": values.strip()}]
+    if not isinstance(values, dict) or not values or values.keys() - ROWS[key].keys():
+        raise ValueError("请按示例填写相应维度下的公开子项。")
+    for value in values.values():
+        check_text(value)
+    return [{"label": label, "value": values[field].strip()}
+            for field, label in ROWS[key].items() if field in values]
+
+
+# ---- 本地浏览器只加载内嵌排版代码与脱敏数据 ----
+def browser_path():
+    candidates = [
+        os.getenv("DNA_CHROME"),
+        "google-chrome", "chromium", "chromium-browser", "chrome", "msedge",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
     ]
-    for path, index in fonts:
-        if path and Path(path).is_file():
-            return ImageFont.truetype(path, size, index=index)
-    raise ValueError("未找到中文字体，请设置 DNA_FONT 指向中文字体文件。")
+    for variable in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        if root := os.getenv(variable):
+            candidates.extend([str(Path(root) / "Google/Chrome/Application/chrome.exe"),
+                               str(Path(root) / "Microsoft/Edge/Application/msedge.exe")])
+    for candidate in candidates:
+        if candidate and (path := shutil.which(candidate)):
+            return path
+    raise ValueError("未找到本地浏览器，请将 DNA_CHROME 设为 Chrome 或 Chromium 可执行文件路径。")
 
 
-def lines(text, face, width):
-    length = face.getlength(text)
-    count = max(1, math.ceil(length / width))
-    limit = min(width, length / count + face.size * 0.95)
-    line = ""
-    for char in text:
-        if line and face.getlength(line + char) > limit:
-            if char in "，。；、！？）”" and len(line) > 1:
-                yield line[:-1]
-                line = line[-1]
-            else:
-                yield line
-                line = ""
-        line += char
-    yield line
+def document(data):
+    source = Path(__file__).with_name("summary.js").read_text(encoding="utf-8")
+    payload = base64.b64encode(json.dumps(data, ensure_ascii=True).encode("ascii")).decode("ascii")
+    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'">
+<body><script>
+{source}
+const card = JSON.parse(atob('{payload}'))
+document.body.textContent = renderSummaryCardPng(card)
+</script></body></html>"""
 
 
-class Card:
-    def __init__(self, image=None):
-        self.draw = ImageDraw.Draw(image) if image else None
-        self.y = 0
-
-    def label(self, x, y, text, size, color, bold=False):
-        if self.draw:
-            self.draw.text((x, y), text, font=font(size, bold), fill=color, anchor="lt")
-
-    def paragraph(self, text, x=76, size=32, color=INK, bold=False):
-        for line in lines(text, font(size, bold), WIDTH - 76 - x):
-            self.label(x, self.y, line, size, color, bold)
-            self.y += size + 16
-
-    def header(self, data):
-        self.y = 156
-        if self.draw:
-            self.draw.rectangle((0, 0, WIDTH, self.y), fill=GREEN)
-        self.label(76, 54, "购房 DNA", 57, PAPER, True)
-        self.label(726, 71, "HOME  /  BRIEF", 32, GOLD, True)
-        self.y += 54
-        self.paragraph(data["overview"], size=43, bold=True)
-        if "budget" in data:
-            self.y += 10
-            self.paragraph(data["budget"], size=33, color=MUTED)
-
-    def weights(self, data):
-        self.y += 44
-        x = 76
-        used = 0
-        for i, weight in enumerate(data["weights"]):
-            used += weight
-            end = 76 + round(used * (WIDTH - 152) / 100)
-            if self.draw and weight:
-                self.draw.rectangle((x, self.y, end - 1, self.y + 19), fill=COLORS[i])
-            self.label(76 + 232 * i, self.y + 55, LABELS[i], 29, MUTED)
-            self.label(76 + 232 * i, self.y + 105, str(weight) + "%", 54, GREEN, True)
-            x = end
-        self.y += 200
-        self.paragraph(data["reason"], size=28, color=MUTED)
-
-    def row(self, title, items, color=GREEN):
-        self.y += 30
-        if self.draw:
-            self.draw.line((76, self.y, WIDTH - 76, self.y), fill=LINE, width=2)
-        self.y += 36
-        self.label(76, self.y, title, 32, color, True)
-        for item in items:
-            self.paragraph(item, x=285)
-
-    def layout(self, data):
-        self.header(data)
-        self.weights(data)
-        for key, title in zip(DIMS, LABELS):
-            self.row(title, [data[key]])
-        for key, title in GROUPS.items():
-            if data.get(key):
-                self.row(title, data[key], "#954d34" if key == "redLines" else GREEN)
-        self.y += 52
-        self.label(76, self.y, "三主任购房 DNA    /    PiroteQueen", 25, MUTED)
-        return self.y + 80
-
-
-def render(data):
-    validate(data)
-    height = Card().layout(data)
-    if height > 10000:
-        raise ValueError("规格单过长，请精简公开条件后重试。")
-    image = Image.new("RGB", (WIDTH, height), PAPER)
-    Card(image).layout(data)
-    return image
+def render(card):
+    data = validate(card)
+    with tempfile.TemporaryDirectory(prefix="housing-") as work:
+        page = Path(work).resolve() / "card.html"
+        page.write_text(document(data), encoding="utf-8")
+        result = subprocess.run([
+            browser_path(), "--headless", "--disable-background-networking",
+            "--no-first-run", "--disable-extensions", "--no-default-browser-check",
+            f"--user-data-dir={work}/profile", "--dump-dom", page.as_uri(),
+        ], capture_output=True, timeout=40)
+    match = re.search(rb"<body>data:image/png;base64,([a-zA-Z0-9+/=]+)</body>", result.stdout)
+    if result.returncode or not match:
+        raise ValueError("浏览器未返回有效规格单，请检查浏览器和小结长度。")
+    png = base64.b64decode(match[1], validate=True)
+    if not png.startswith(b"\x89PNG\r\n\x1a\n") or int.from_bytes(png[16:20], "big") != 1080:
+        raise ValueError("规格单图像无效。")
+    return png
 
 
 def main():
@@ -171,9 +135,13 @@ def main():
         parser.error("输出文件必须使用 .png 扩展名。")
     try:
         raw = args.input.read_text(encoding="utf-8") if args.input else sys.stdin.read()
+        if args.output.exists():
+            parser.error("文件已存在，请换一个输出文件名。")
         image = render(json.loads(raw))
         with args.output.open("xb") as stream:
-            image.save(stream, format="PNG")
+            stream.write(image)
+    except subprocess.TimeoutExpired:
+        parser.error("本地浏览器超时，请稍后重试。")
     except (ValueError, OSError) as err:
         parser.error(str(err))
 

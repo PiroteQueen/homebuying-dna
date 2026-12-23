@@ -1,5 +1,5 @@
 <!--
-[INPUT]: 已确认条件、权重与本地排版脚本
+[INPUT]: 已确认条件、权重与网页原版 Canvas 排版脚本
 [OUTPUT]: PNG 小结、经纪人和自用档案的交付模板
 [POS]: 购房 DNA 按需参考
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -21,9 +21,17 @@
 ## 小结卡片
 
 1. 单独构建一份可分享小结，参照 [虚构数据](../examples/sample.json) 的结构。只取允许披露的事实，不得输入完整报告、原始对话或 B 版。重新检查文字中的身份线索、私人地址与不公开的金额。脚本只做有限拦截，不能代替脱敏复核。
-2. 必填 `overview`（城市、用途、居室、面积口径）、`weights`（按上述顺序的四个整数）、`reason`（30 字内的客观理由，权重未经确认时标为建议）、`layout`、`amenities`、`location`、`community`（各维度一条短文本，缺资料写“待确认”）。可选 `budget` 是获准公开的金额。可选数组 `redLines`、`acceptables` 各至多六条，`solutions` 至多三条。不用第二人称、诊断和口号。单条至多 150 字，草案在首行标注。
+2. 必填 `overview`（城市、用途、居室、面积口径）、`weights`（按上述顺序的四个整数）、`reason`（30 字内的客观理由，权重未经确认时标为建议）、`layout`、`amenities`、`location`、`community`（按下表逐项填写对象，省略未知子项，整项缺失时写“待确认”）。可选 `budget` 是获准公开的金额。可选数组 `redLines`、`acceptables` 各至多六条，`solutions` 至多三条。不用第二人称、诊断和口号。单条至多 150 字，草案在首行标注。
+
+   | 维度 | 允许的子项 |
+   | --- | --- |
+   | `layout` | `orientation` 朝向、`rooms` 居室、`area` 面积、`floorPlan` 格局楼层 |
+   | `amenities` | `subway` 地铁、`dailyLife` 生活商圈、`leisure` 休闲医疗 |
+   | `location` | `commute` 上班通勤、`preferredAreas` 可选区域、`excludedAreas` 拒绝区域 |
+   | `community` | `property` 物业房型、`parkingAndVibe` 车位环境、`renovation` 装修态度 |
+
 3. 使用运行环境的文件输出目录和不含姓名的新文件名。把小结用 JSON 序列化后直接送到脚本的标准输入。以 Skill 所在目录为基准，调用 `python3 scripts/render_card.py <输出目录>/homebuying-dna.png`。使用参数数组和标准输入，不把用户内容拼入可执行命令。环境要求见 [使用说明](../README.md)。不把用户文件写到示例目录。
-4. 检查退出码、PNG 能否打开、文字是否完整及分享范围。成功后在回复里直接附图或链接。已有同名文件时换名，字段校验失败时只修改错误字段并重试。无 Python、Pillow、可用中文字体或文件交付能力时，说明限制，改给同内容的文字小结。不要声称已附图。
+4. 检查退出码、PNG 能否打开、文字是否完整及分享范围。成功后在回复里直接附图或链接。已有同名文件时换名，字段校验失败时只修改错误字段并重试。缺少 Python、本地 Chrome 或 Chromium、可用中文字体或文件交付能力时，说明限制，改给同内容的文字小结。不要声称已附图。
 
 ## A 版 · 发给经纪人的微信
 

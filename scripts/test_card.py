@@ -1,5 +1,5 @@
 """
-[INPUT]: 示例小结与本地渲染器
+[INPUT]: 示例小结、公开字段校验与本地浏览器 Canvas
 [OUTPUT]: 图像、字段、脱敏、布局和文件保护回归
 [POS]: 购房 DNA 排版工具的独立验收
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -11,9 +11,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from PIL import Image
+from render_card import render, validate
 
-from render_card import font, lines, render, validate
+
+def size(png):
+    return tuple(int.from_bytes(png[i:i+4], "big") for i in (16, 20))
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = json.loads((ROOT / "examples/sample.json").read_text(encoding="utf-8"))
@@ -37,13 +39,23 @@ class CardTest(unittest.TestCase):
                 validate(dict(DATA, weights=weights))
         validate(dict(DATA, weights=[100, 0, 0, 0]))
 
+    def test_spec_rows(self):
+        blocks = validate(DATA)["blocks"]
+        self.assertEqual([r["label"] for r in blocks[0]], ["朝向", "居室", "面积", "格局楼层"])
+        self.assertEqual(blocks[2][0]["label"], "上班通勤")
+        self.assertEqual(blocks[3][-1]["label"], "装修态度")
+        for fields in ({"buyerProfile": "private"}, {"rooms": "独居"}, {}, {"area": 60}):
+            with self.assertRaises(ValueError):
+                validate(dict(DATA, layout=fields))
+
+    def test_old_text(self):
+        old = validate(dict(DATA, layout="两室一厅"))
+        self.assertEqual(old["blocks"][0], [{"label": "筛选条件", "value": "两室一厅"}])
+
     def test_wrap(self):
-        face = font(32)
-        text = "两室一厅，套内不低于 60 ㎡。" * 5
-        wrapped = list(lines(text, face, 719))
-        self.assertEqual("".join(wrapped), text)
-        self.assertTrue(all(face.getlength(line) <= 719 for line in wrapped))
-        self.assertGreater(render(dict(DATA, layout=text)).height, render(DATA).height)
+        text = "两室一厅，套内不低于 60 ㎡。" * 6
+        changed = dict(DATA, layout=dict(DATA["layout"], rooms=text))
+        self.assertGreater(size(render(changed))[1], size(render(DATA))[1])
 
     def test_optional_budget_and_limits(self):
         card = DATA.copy()
@@ -59,12 +71,11 @@ class CardTest(unittest.TestCase):
             args = [sys.executable, str(ROOT / "scripts/render_card.py"), str(target)]
             data = json.dumps(DATA).encode()
             subprocess.run(args, input=data, check=True)
-            with Image.open(target) as image:
-                self.assertEqual(image.format, "PNG")
-                self.assertEqual(image.width, 1080)
-                self.assertFalse(image.info)
-                image.verify()
             before = target.read_bytes()
+            self.assertTrue(before.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertTrue(before.endswith(b"IEND\xaeB\x60\x82"))
+            self.assertEqual(size(before)[0], 1080)
+            self.assertGreater(size(before)[1], 1500)
             attempt = subprocess.run(args, input=data, capture_output=True)
             self.assertNotEqual(attempt.returncode, 0)
             self.assertEqual(before, target.read_bytes())
