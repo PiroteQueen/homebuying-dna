@@ -1,0 +1,12 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+/agents/
+/output/
+*.png
+*.json
+!/examples/sample.png
+!/examples/sample.json
